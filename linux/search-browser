@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Search for Linux: the Mac app's idea on WebKitGTK.
+
+Tabs down the left, one field, the page. Ad blocker before the page,
+private tabs, session restore. Everything else stays out of the way.
+"""
+import json
+import os
+import re
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("WebKit", "6.0")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, WebKit  # noqa: E402
+
+APP_ID = "app.searchbrowser.Linux"
+DATA = os.path.join(GLib.get_user_data_dir(), "search-browser")
+CACHE = os.path.join(GLib.get_user_cache_dir(), "search-browser")
+SESSION = os.path.join(DATA, "session.json")
+ENGINE = os.environ.get("SEARCH_ENGINE", "https://www.google.com/search?q=%s")
+
+# The Mac app's block list (Sources/Search/Shield.swift), same WebKit rule format.
+UNWANTED = [
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+    "googletagservices.com", "google-analytics.com", "googletagmanager.com",
+    "adservice.google.com", "amazon-adsystem.com", "adnxs.com", "adsrvr.org",
+    "criteo.com", "criteo.net", "taboola.com", "outbrain.com",
+    "rubiconproject.com", "pubmatic.com", "openx.net", "casalemedia.com",
+    "smartadserver.com", "sharethrough.com", "indexww.com", "bidswitch.net",
+    "33across.com", "teads.tv", "moatads.com", "adroll.com",
+    "scorecardresearch.com", "quantserve.com", "chartbeat.com",
+    "hotjar.com", "mouseflow.com", "fullstory.com", "clarity.ms",
+    "mixpanel.com", "amplitude.com", "segment.com", "segment.io",
+    "branch.io", "appsflyer.com", "adjust.com", "analytics.tiktok.com",
+    "connect.facebook.net", "ads-twitter.com", "analytics.twitter.com",
+    "intergient.com", "btloader.com", "ad-delivery.net", "mentorsticks.com",
+    "dns-finder.com", "confiant-integrations.net", "cloudflareinsights.com",
+    "smartclip.net", "imrworldwide.com",
+]
+SLOTS = [
+    ".adsbygoogle", "ins.adsbygoogle", '[id^="google_ads_"]',
+    '[id^="div-gpt-ad"]', '[id^="taboola-"]', "#taboola-below-article",
+    'iframe[src*="doubleclick.net"]', 'iframe[src*="googlesyndication"]',
+    'iframe[src*="amazon-adsystem"]',
+    ".ad-slot", ".ad-slot-container", ".top-banner-ad-container",
+    ".ad-leaderboard", ".ad-billboard", ".ad-giga", ".ad-mpu", ".ad-mrec",
+    ".ad-unit", ".adunit", ".adslot", ".dfp-ad", ".gpt-ad", ".w_ad",
+]
+SLOTS_BY_SITE = [
+    (["*as.com", "*elpais.com"], ".ad"),
+    (["*theguardian.com"], ".top-fronts-banner-ad-container"),
+    (["*independent.co.uk", "*the-independent.com"], "#billboard-wrapper"),
+    (["*cnn.com"], ".ad-slot-header__wrapper"),
+    (["*albumoftheyear.org"], ".headerAd, .homePageAdSquare"),
+    (["*reddit.com"], "shreddit-ad-post, shreddit-comments-page-ad, shreddit-sidebar-ad, "
+                      "shreddit-dynamic-ad-link, comment-tree-ad, .promotedlink"),
+]
+
+
+def block_rules():
+    rules = [{
+        "trigger": {"url-filter": "^https?://([^/]+\\.)?" + re.escape(d).replace("\\-", "-") + "[:/]",
+                    "load-type": ["third-party"]},
+        "action": {"type": "block"},
+    } for d in UNWANTED]
+    rules.append({"trigger": {"url-filter": ".*"},
+                  "action": {"type": "css-display-none", "selector": ", ".join(SLOTS)}})
+    rules += [{"trigger": {"url-filter": ".*", "if-domain": sites},
+               "action": {"type": "css-display-none", "selector": sel}} for sites, sel in SLOTS_BY_SITE]
+    return json.dumps(rules)
+
+
+def to_url(text):
+    """An address goes there; anything else is a search."""
+    text = text.strip()
+    if not text:
+        return None
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", text) and not re.match(r"^[^/:]+:\d", text):
+        return text  # has a scheme (https:, file:, about:)
+    if " " not in text and (re.match(r"^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(/|$)", text)
+                            or re.match(r"^[^/\s]+\.[a-zA-Z]{2,}(:\d+)?(/|$)", text)):
+        return "https://" + text
+    return ENGINE.replace("%s", GLib.Uri.escape_string(text, None, False))
+
+
+class Tab:
+    def __init__(self, view, private):
+        self.view = view
+        self.private = private
+        self.row = Gtk.ListBoxRow()
+        box = Gtk.Box(spacing=6, margin_start=8, margin_end=4, margin_top=4, margin_bottom=4)
+        self.label = Gtk.Label(label="New tab", xalign=0, hexpand=True,
+                               ellipsize=3)  # Pango.EllipsizeMode.END
+        if private:
+            box.append(Gtk.Image(icon_name="security-high-symbolic", tooltip_text="Private"))
+        box.append(self.label)
+        self.close = Gtk.Button(icon_name="window-close-symbolic", has_frame=False, opacity=0)
+        box.append(self.close)
+        hover = Gtk.EventControllerMotion()
+        hover.connect("enter", lambda *_: self.close.set_opacity(1))
+        hover.connect("leave", lambda *_: self.close.set_opacity(0))
+        box.add_controller(hover)
+        self.row.set_child(box)
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Search", default_width=1280, default_height=800)
+        self.tabs = []
+        self.closed = []
+        self.filter = None
+
+        os.makedirs(DATA, exist_ok=True)
+        self.network = WebKit.NetworkSession.new(DATA, CACHE)
+        self.network.get_cookie_manager().set_persistent_storage(
+            os.path.join(DATA, "cookies.sqlite"), WebKit.CookiePersistentStorage.SQLITE)
+        self.network.connect("download-started", self.on_download)
+        self.private_network = WebKit.NetworkSession.new_ephemeral()
+        self.private_network.connect("download-started", self.on_download)
+
+        self.settings = WebKit.Settings(enable_developer_extras=True, enable_smooth_scrolling=True,
+                                        hardware_acceleration_policy=WebKit.HardwareAccelerationPolicy.ALWAYS)
+
+        self.entry = Gtk.Entry(placeholder_text="Search or enter address",
+                               margin_start=6, margin_end=6, margin_top=6, margin_bottom=6)
+        self.entry.connect("activate", self.on_go)
+        self.list = Gtk.ListBox(css_classes=["navigation-sidebar"])
+        self.list.connect("row-selected", self.on_row)
+        scroll = Gtk.ScrolledWindow(vexpand=True, child=self.list,
+                                    hscrollbar_policy=Gtk.PolicyType.NEVER)
+        newtab = Gtk.Button(icon_name="list-add-symbolic", has_frame=False, tooltip_text="New tab (Ctrl+T)")
+        newtab.connect("clicked", lambda *_: self.new_tab(focus=True))
+        self.side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=220)
+        for w in (self.entry, scroll, newtab):
+            self.side.append(w)
+
+        self.stack = Gtk.Stack(hexpand=True)
+        self.find = Gtk.SearchEntry(placeholder_text="Find in page")
+        self.find.connect("search-changed", self.on_find)
+        self.find.connect("activate", lambda *_: self.current.view.get_find_controller().search_next())
+        self.find.connect("stop-search", lambda *_: self.findbar.set_search_mode(False))
+        self.findbar = Gtk.SearchBar(child=self.find, show_close_button=True)
+        self.findbar.connect("notify::search-mode-enabled", self.on_find_toggled)
+        main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        main.append(self.findbar)
+        main.append(self.stack)
+
+        self.paned = Gtk.Paned(start_child=self.side, end_child=main, position=220,
+                               shrink_start_child=False, resize_start_child=False)
+        self.set_content(self.paned)
+        self.connect("close-request", lambda *_: self.save() or False)
+
+        self.keys()
+        WebKit.UserContentFilterStore.new(os.path.join(DATA, "filters")).save(
+            "shield", GLib.Bytes.new(block_rules().encode()), None, self.on_filter)
+
+    # ---- tabs -------------------------------------------------------------
+
+    @property
+    def current(self):
+        row = self.list.get_selected_row()
+        return next((t for t in self.tabs if t.row is row), None)
+
+    def new_tab(self, url=None, private=False, focus=False, related=None, select=True):
+        ucm = WebKit.UserContentManager()
+        if self.filter:
+            ucm.add_filter(self.filter)
+        if related is not None:
+            view = WebKit.WebView(related_view=related, user_content_manager=ucm)
+        else:
+            view = WebKit.WebView(network_session=self.private_network if private else self.network,
+                                  user_content_manager=ucm, settings=self.settings)
+        tab = Tab(view, private or (related is not None and related.get_network_session().is_ephemeral()))
+        self.tabs.append(tab)
+        self.list.append(tab.row)
+        self.stack.add_child(view)
+        tab.close.connect("clicked", lambda *_: self.close_tab(tab))
+        view.connect("notify::title", lambda v, _: tab.label.set_label(v.get_title() or v.get_uri() or "New tab"))
+        view.connect("notify::uri", lambda v, _: self.current is tab and self.show_uri(v))
+        view.connect("create", self.on_create)
+        view.connect("close", lambda *_: self.close_tab(tab))
+        if url:
+            view.load_uri(url)
+        if select:
+            self.list.select_row(tab.row)
+        if focus:
+            self.entry.grab_focus()
+        return tab
+
+    def close_tab(self, tab):
+        if tab not in self.tabs:
+            return
+        i = self.tabs.index(tab)
+        if not tab.private and tab.view.get_uri():
+            self.closed.append(tab.view.get_uri())
+        self.tabs.remove(tab)
+        self.list.remove(tab.row)
+        self.stack.remove(tab.view)
+        tab.view.try_close()
+        if not self.tabs:
+            self.new_tab(focus=True)
+        else:
+            self.list.select_row(self.tabs[min(i, len(self.tabs) - 1)].row)
+
+    def select(self, i):
+        if self.tabs:
+            self.list.select_row(self.tabs[i % len(self.tabs)].row)
+
+    def step(self, d):
+        if self.current:
+            self.select(self.tabs.index(self.current) + d)
+
+    def show_uri(self, view):
+        uri = view.get_uri() or ""
+        self.entry.set_text("" if uri.startswith("about:") else uri)
+
+    # ---- signals ----------------------------------------------------------
+
+    def on_row(self, _list, row):
+        tab = self.current
+        if tab:
+            self.stack.set_visible_child(tab.view)
+            self.show_uri(tab.view)
+            if tab.view.get_uri():
+                tab.view.grab_focus()
+
+    def on_go(self, entry):
+        url = to_url(entry.get_text())
+        if url:
+            (self.current or self.new_tab()).view.load_uri(url)
+            self.current.view.grab_focus()
+
+    def on_create(self, view, _action):
+        return self.new_tab(related=view).view  # popups and target=_blank become tabs
+
+    def on_download(self, _session, download):
+        def decide(dl, name):
+            folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or GLib.get_home_dir()
+            dl.set_destination(os.path.join(folder, os.path.basename(name)))
+            return True
+        download.connect("decide-destination", decide)
+        download.connect("finished", lambda dl: Gio.Application.get_default().send_notification(
+            None, Gio.Notification.new(f"Downloaded {os.path.basename(dl.get_destination() or '')}")))
+
+    def on_filter(self, store, result):
+        try:
+            self.filter = store.save_finish(result)
+        except GLib.Error as e:
+            print("block list:", e.message, file=sys.stderr)
+            return
+        for t in self.tabs:
+            t.view.get_user_content_manager().add_filter(self.filter)
+
+    def on_find(self, entry):
+        fc = self.current.view.get_find_controller()
+        if entry.get_text():
+            fc.search(entry.get_text(), WebKit.FindOptions.CASE_INSENSITIVE | WebKit.FindOptions.WRAP_AROUND, 1000)
+        else:
+            fc.search_finish()
+
+    def on_find_toggled(self, bar, _):
+        if bar.get_search_mode():
+            self.find.grab_focus()
+        elif self.current:
+            self.current.view.get_find_controller().search_finish()
+
+    # ---- keyboard ---------------------------------------------------------
+
+    def keys(self):
+        v = lambda: self.current.view  # noqa: E731
+        actions = {
+            "<Control>l": lambda: (self.entry.grab_focus(), self.entry.select_region(0, -1)),
+            "<Control>t": lambda: self.new_tab(focus=True),
+            "<Control><Shift>n": lambda: self.new_tab(private=True, focus=True),
+            "<Control>w": lambda: self.close_tab(self.current),
+            "<Control><Shift>t": lambda: self.closed and self.new_tab(self.closed.pop()),
+            "<Control>r": lambda: v().reload(),
+            "F5": lambda: v().reload(),
+            "<Control><Shift>r": lambda: v().reload_bypass_cache(),
+            "<Alt>Left": lambda: v().go_back(),
+            "<Alt>Right": lambda: v().go_forward(),
+            "<Control>bracketleft": lambda: v().go_back(),
+            "<Control>bracketright": lambda: v().go_forward(),
+            "<Control>Tab": lambda: self.step(1),
+            "<Control><Shift>Tab": lambda: self.step(-1),
+            "<Control>Page_Down": lambda: self.step(1),
+            "<Control>Page_Up": lambda: self.step(-1),
+            "<Control>s": lambda: self.side.set_visible(not self.side.get_visible()),
+            "<Control>f": lambda: self.findbar.set_search_mode(True),
+            "<Control>d": lambda: self.new_tab(v().get_uri()),
+            "<Control><Shift>c": lambda: self.get_clipboard().set(v().get_uri() or ""),
+            "<Control>plus": lambda: v().set_zoom_level(v().get_zoom_level() + 0.1),
+            "<Control>equal": lambda: v().set_zoom_level(v().get_zoom_level() + 0.1),
+            "<Control>minus": lambda: v().set_zoom_level(max(0.3, v().get_zoom_level() - 0.1)),
+            "<Control>0": lambda: v().set_zoom_level(1.0),
+            "F12": lambda: v().get_inspector().show(),
+            "Escape": lambda: (self.findbar.set_search_mode(False), v().grab_focus()),
+        }
+        for n in range(1, 10):  # Ctrl+9 is the last tab, as in the Mac app
+            actions[f"<Control>{n}"] = (lambda n=n: self.select(-1 if n == 9 else n - 1))
+        sc = Gtk.ShortcutController(scope=Gtk.ShortcutScope.GLOBAL,
+                                    propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        for accel, fn in actions.items():
+            sc.add_shortcut(Gtk.Shortcut(trigger=Gtk.ShortcutTrigger.parse_string(accel),
+                                         action=Gtk.CallbackAction.new(lambda *_, fn=fn: (fn(), True)[1])))
+        self.add_controller(sc)
+
+    # ---- session ----------------------------------------------------------
+
+    def save(self):
+        tabs = [t.view.get_uri() for t in self.tabs if not t.private and t.view.get_uri()]
+        cur = self.current
+        i = tabs.index(cur.view.get_uri()) if cur and not cur.private and cur.view.get_uri() in tabs else 0
+        with open(SESSION, "w") as f:
+            json.dump({"tabs": tabs, "current": i}, f)
+
+    def restore(self, urls):
+        try:
+            with open(SESSION) as f:
+                s = json.load(f)
+        except (OSError, ValueError):
+            s = {"tabs": [], "current": 0}
+        for u in s["tabs"]:
+            self.new_tab(u, select=False)
+        if self.tabs:
+            self.select(s.get("current", 0))
+        for u in urls:
+            self.new_tab(to_url(u))
+        if not self.tabs:
+            self.new_tab(focus=True)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
+        self.win = None
+
+    def window(self, urls=()):
+        if not self.win:
+            self.win = Window(self)
+            self.win.restore(urls)
+        else:
+            for u in urls:
+                self.win.new_tab(to_url(u))
+        self.win.present()
+
+    def do_activate(self):
+        self.window()
+
+    def do_open(self, files, _n, _hint):
+        self.window([f.get_uri() for f in files])
+
+
+if __name__ == "__main__":
+    if "--test" in sys.argv:
+        assert to_url("example.com") == "https://example.com"
+        assert to_url("localhost:3000/x") == "https://localhost:3000/x"
+        assert to_url("http://a.b") == "http://a.b"
+        assert to_url("about:blank") == "about:blank"
+        assert to_url("hello world").startswith(ENGINE.split("%s")[0])
+        assert to_url("python").startswith(ENGINE.split("%s")[0])
+        assert len(json.loads(block_rules())) == len(UNWANTED) + 1 + len(SLOTS_BY_SITE)
+        print("ok")
+        sys.exit()
+    sys.exit(App().run(sys.argv))
